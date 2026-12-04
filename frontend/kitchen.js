@@ -187,18 +187,29 @@ function escapeHtml(s) {
 }
 
 function openBrowserTicketPrint(ticket) {
+    const paid = !!(ticket && ticket.paid);
+    const isTheke = paid || String(ticket.channel || "") === "station";
     const items = (ticket.items || [])
         .map(i =>
             "<div class='item'><div class='qty'>" + escapeHtml(i.quantity) + "x</div>" +
             "<div class='iname'>" + escapeHtml(i.name) + "</div></div>"
         )
         .join("");
+    const who = isTheke ? (ticket.waiter_name || "THEKE") : (ticket.waiter_name || "—");
+    const tableLine = isTheke
+        ? escapeHtml(ticket.table_name || "Theke")
+        : ("TISCH " + escapeHtml(ticket.table_name || "—"));
+    const paidBanner = paid
+        ? "<div class='paid'>BEZAHLT</div><hr class='sep'>"
+        : "";
+    const foot = paid ? "BEZAHLT – zur Ausgabe" : "Laufzettel – kein Kassenbon";
     const html =
         "<!DOCTYPE html><html><head><meta charset='utf-8'><title>Bon</title><style>" +
         "@page{size:80mm auto;margin:3mm}" +
         "body{font-family:Arial Black,Arial,sans-serif;font-size:14px;width:74mm;margin:0;color:#000;background:#fff}" +
         ".logo{display:block;width:48mm;max-height:28mm;margin:0 auto 4px;object-fit:contain}" +
         ".station{text-align:center;font-size:16px;font-weight:800;margin:4px 0}" +
+        ".paid{text-align:center;font-size:34px;font-weight:900;margin:6px 0}" +
         ".waiter{text-align:center;font-size:32px;font-weight:900;line-height:1.05;margin:8px 0}" +
         ".table{font-size:28px;font-weight:900;line-height:1.1;margin:6px 0}" +
         ".meta{font-size:16px;font-weight:700;margin:2px 0}" +
@@ -208,14 +219,15 @@ function openBrowserTicketPrint(ticket) {
         ".foot{text-align:center;font-size:11px;margin-top:8px}" +
         "</style></head><body>" +
         "<img class='logo' src='ticket_logo.png' alt=''>" +
+        paidBanner +
         "<div class='station'>" + escapeHtml(ticket.station_name || "") + "</div>" +
-        "<div class='waiter'>" + escapeHtml(ticket.waiter_name || "—") + "</div>" +
+        "<div class='waiter'>" + escapeHtml(who) + "</div>" +
         "<hr class='sep'>" +
-        "<div class='table'>TISCH " + escapeHtml(ticket.table_name || "—") + "</div>" +
+        "<div class='table'>" + tableLine + "</div>" +
         "<div class='meta'>Order #" + escapeHtml(ticket.order_number || "") + "</div>" +
         "<div class='meta'>Zeit " + escapeHtml(ticket.created_at || "") + "</div>" +
         "<hr class='sep'>" + items + "<hr class='sep'>" +
-        "<div class='foot'>Laufzettel – kein Kassenbon</div>" +
+        "<div class='foot'>" + foot + "</div>" +
         "</body></html>";
     const w = window.open("", "_blank", "width=340,height=560");
     if (!w) throw new Error("Popup blockiert – bitte Popups für Gastro erlauben");
@@ -277,6 +289,18 @@ async function printStationOrderBon(orderId, ev) {
             }
             printedOrderIds.add(Number(orderId));
         }
+        // Bedienungs-Bon gedruckt → explizit In Zubereitung (kein Ready-Weiterdrehen)
+        try {
+            await fetchWithTimeout(
+                API + "/station/" + STATION_ID + "/orders/" + orderId + "/status",
+                {
+                    method: "POST",
+                    headers: { "Content-Type": "application/json" },
+                    body: JSON.stringify({ set: "preparing" }),
+                },
+                8000
+            );
+        } catch (_) {}
     } catch (err) {
         alert(err && err.message ? err.message : "Druck fehlgeschlagen");
     }

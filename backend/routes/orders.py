@@ -2,6 +2,7 @@ from flask import Blueprint, request, jsonify
 from activity import log_order_created, log_order_paid, log_station_status
 from printer import (
     is_ticket_autoprint_enabled,
+    mark_station_status,
     print_station_order_async,
     print_tab_extract,
     station_printer_cfg,
@@ -260,6 +261,7 @@ def station_display(station_id):
         WHERE oss.station_id = ?
           AND o.event_id = ?
           AND o.status != 'paid'
+          AND COALESCE(o.source, 'waiter') != 'station'
           AND sc.station_id = ?
           AND sc.event_id = ?
           AND oi.quantity_open > 0
@@ -569,6 +571,8 @@ def station_display(station_id):
 def update_status(station_id, order_id):
 
     conn = get_db_connection()
+    data = request.json or {}
+    wanted = str(data.get("set") or data.get("status") or "").strip().lower()
 
     current = conn.execute("""
         SELECT status
@@ -588,7 +592,18 @@ def update_status(station_id, order_id):
         conn.close()
         return jsonify({"status": "ready", "unchanged": True})
 
-    if cur == "new":
+    if wanted in ("new", "preparing", "ready"):
+        # Explizit gesetzt (z.B. nach Autodruck → preparing), kein Weiterdrehen
+        if cur == wanted:
+            conn.close()
+            return jsonify({"status": cur, "unchanged": True})
+        # Nur vorwaerts: new→preparing→ready
+        order = {"new": 0, "preparing": 1, "ready": 2}
+        if order.get(wanted, 0) < order.get(cur, 0):
+            conn.close()
+            return jsonify({"status": cur, "unchanged": True})
+        new_status = wanted
+    elif cur == "new":
         new_status = "preparing"
     elif cur == "preparing":
         new_status = "ready"
@@ -966,7 +981,8 @@ def pay_item(order_id):
         conn.close()
         return jsonify({"error": "order not found"}), 404
 
-    if payment_type != "internal":
+    # Theken-Orders (source=station): Zahlen vor Ausgabe – kein Prep-Gate
+    if payment_type != "internal" and str(order_row["source"] or "") != "station":
         prep_ok, prep_detail = _order_item_prep_detail(conn, order_id, order_item_id, order_row["event_id"])
         if not prep_ok:
             conn.close()
@@ -1042,7 +1058,9 @@ def pay_item(order_id):
         WHERE order_id = ?
     """, (order_id,)).fetchone()
 
+    fully_paid = False
     if remaining["open_sum"] == 0:
+        fully_paid = True
         conn.execute("""
             UPDATE orders
             SET status = 'paid'
@@ -1052,9 +1070,26 @@ def pay_item(order_id):
         if payment_type == "internal":
             how = "als Personal verbucht"
         log_order_paid(conn, order_id, amount=payment_amount if payment_type != "tab" else amount, how=how)
+        # Theke: nach Kassieren → Fertig + bezahlter Bon
+        if str(order_row["source"] or "") == "station" and order_row["source_station_id"]:
+            sid = int(order_row["source_station_id"])
+            mark_station_status(conn, order_id, sid, "ready")
 
     conn.commit()
     conn.close()
+
+    if (
+        fully_paid
+        and str(order_row["source"] or "") == "station"
+        and order_row["source_station_id"]
+        and payment_type in ("paid", "card", "tab", "internal")
+    ):
+        print_station_order_async(
+            order_id,
+            [int(order_row["source_station_id"])],
+            paid=payment_type in ("paid", "card"),
+            mark_preparing=False,
+        )
 
     return jsonify({"paid_amount": payment_amount, "payment_type": payment_type, "tab_amount": amount if payment_type == "tab" else 0})
 
@@ -1340,7 +1375,7 @@ def station_create_order(station_id):
     log_order_created(conn, order_id)
     conn.commit()
     conn.close()
-    print_station_order_async(order_id, [station_id])
+    # Theke: Bon erst nach Kassieren (mit BEZAHLT), nicht schon bei Aufnahme
     return jsonify({"status": "ok", "order_id": order_id})
 
 
@@ -1514,7 +1549,8 @@ def station_settle_order(station_id, order_id):
         conn.close()
         return jsonify({"status": "nothing open"}), 200
 
-    if not terminal:
+    # Theken-Direktverkauf: Zahlen vor Ausgabe – kein ready-Gate
+    if not terminal and str(order_meta["source"] or "") != "station":
         oss_row = conn.execute("""
             SELECT status
             FROM order_station_status
@@ -1589,15 +1625,26 @@ def station_settle_order(station_id, order_id):
         FROM order_items
         WHERE order_id = ?
     """, (order_id,)).fetchone()
+    fully_paid = False
     if int(remaining["open_sum"]) == 0:
+        fully_paid = True
         conn.execute("UPDATE orders SET status='paid' WHERE id = ?", (order_id,))
         how = "auf Deckel geschrieben" if payment_type == "tab" else "kassiert"
         if payment_type == "internal":
             how = "als Personal verbucht"
         log_order_paid(conn, order_id, amount=amount_raw if payment_type != "paid" and payment_type != "card" else amount, how=how)
+        if str(order_meta["source"] or "") == "station":
+            mark_station_status(conn, order_id, station_id, "ready")
 
     conn.commit()
     conn.close()
+    if fully_paid and str(order_meta["source"] or "") == "station":
+        print_station_order_async(
+            order_id,
+            [station_id],
+            paid=payment_type in ("paid", "card"),
+            mark_preparing=False,
+        )
     return jsonify({"status": "ok", "payment_type": payment_type, "amount": amount})
 
 

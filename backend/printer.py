@@ -461,10 +461,13 @@ def build_station_ticket(
     created_at: str,
     items: list[dict],
     event_name: str = "",
+    paid: bool = False,
+    channel: str = "",
 ) -> bytes:
     """ESC/POS-Laufzettel 80mm – Kopf mit Event, grosse Artikelzeilen."""
     out = bytearray()
     out.extend(_escpos_init())
+    is_theke = paid or str(channel or "").lower() == "station"
 
     # Optional Bild-Logo – oft Muell auf A795, daher default aus
     if TICKET_LOGO_ENABLED:
@@ -494,6 +497,15 @@ def build_station_ticket(
             out.extend(_size(0x00))
         out.extend(_nl(_line("=")))
 
+    if paid:
+        out.extend(_align(1))
+        out.extend(_size(0x11))
+        out.extend(_bold(True))
+        out.extend(_nl("BEZAHLT"))
+        out.extend(_bold(False))
+        out.extend(_size(0x00))
+        out.extend(_nl(_line("=")))
+
     out.extend(_align(1))
     out.extend(_size(0x01))  # nur doppelte Breite (stabiler als 0x11 überall)
     for part in _wrap((station_name or "STATION").upper(), PAPER_CHARS_DOUBLE):
@@ -501,22 +513,28 @@ def build_station_ticket(
     out.extend(_size(0x00))
     out.extend(_nl(_line("-")))
 
-    # Bedienung sehr gross
+    # Bedienung / Theke sehr gross
     out.extend(_align(1))
     out.extend(_size(0x11))
     out.extend(_bold(True))
-    for part in _wrap((waiter_name or "-").upper(), PAPER_CHARS_DOUBLE):
+    who = "THEKE" if is_theke else (waiter_name or "-")
+    for part in _wrap(str(who).upper(), PAPER_CHARS_DOUBLE):
         out.extend(_nl(part))
     out.extend(_bold(False))
     out.extend(_size(0x00))
     out.extend(_nl(_line("-")))
 
-    # Tisch gross
+    # Tisch / Theke
     out.extend(_align(0))
     out.extend(_size(0x11))
     out.extend(_bold(True))
-    for part in _wrap(f"TISCH {table_name or '-'}", PAPER_CHARS_DOUBLE):
-        out.extend(_nl(part))
+    if is_theke:
+        label = table_name if table_name and table_name not in ("—", "-", "") else "Theke"
+        for part in _wrap(str(label).upper(), PAPER_CHARS_DOUBLE):
+            out.extend(_nl(part))
+    else:
+        for part in _wrap(f"TISCH {table_name or '-'}", PAPER_CHARS_DOUBLE):
+            out.extend(_nl(part))
     out.extend(_bold(False))
     out.extend(_size(0x00))
 
@@ -544,7 +562,10 @@ def build_station_ticket(
 
     out.extend(_nl(_line("=")))
     out.extend(_align(1))
-    out.extend(_nl("Laufzettel - kein Kassenbon"))
+    if paid:
+        out.extend(_nl("BEZAHLT - zur Ausgabe"))
+    else:
+        out.extend(_nl("Laufzettel - kein Kassenbon"))
     out.extend(_align(0))
     out.extend(_escpos_cut())
     return bytes(out)
@@ -1073,7 +1094,13 @@ def send_to_printer(cfg: dict, payload: bytes, *, station_id: int = 0) -> str:
     return last
 
 
-def fetch_station_ticket_data(conn, order_id: int, station_id: int) -> dict | None:
+def fetch_station_ticket_data(
+    conn,
+    order_id: int,
+    station_id: int,
+    *,
+    paid: bool = False,
+) -> dict | None:
     order = conn.execute(
         """
         SELECT
@@ -1081,6 +1108,8 @@ def fetch_station_ticket_data(conn, order_id: int, station_id: int) -> dict | No
             o.order_number,
             o.created_at,
             o.waiter_id,
+            o.source,
+            o.status AS order_status,
             t.name AS table_name,
             u.name AS waiter_name,
             st.name AS station_name,
@@ -1097,23 +1126,45 @@ def fetch_station_ticket_data(conn, order_id: int, station_id: int) -> dict | No
     if not order:
         return None
 
-    items = conn.execute(
-        """
-        SELECT
-            COALESCE(oi.product_name, p.name) AS name,
-            oi.quantity_open AS quantity
-        FROM order_items oi
-        JOIN products p ON p.id = oi.product_id
-        JOIN station_categories sc
-          ON sc.category_id = p.category_id
-         AND sc.station_id = ?
-         AND sc.event_id = p.event_id
-        WHERE oi.order_id = ?
-          AND oi.quantity_open > 0
-        ORDER BY oi.id ASC
-        """,
-        (station_id, order_id),
-    ).fetchall()
+    source = str(order["source"] or "waiter")
+    want_paid = bool(paid) or str(order["order_status"] or "") == "paid"
+    qty_expr = "oi.quantity_paid" if want_paid else "oi.quantity_open"
+    qty_filter = "oi.quantity_paid > 0" if want_paid else "oi.quantity_open > 0"
+
+    from app_mode import is_single_terminal_mode
+
+    if is_single_terminal_mode(conn) or source == "station":
+        items = conn.execute(
+            f"""
+            SELECT
+                COALESCE(oi.product_name, p.name) AS name,
+                {qty_expr} AS quantity
+            FROM order_items oi
+            JOIN products p ON p.id = oi.product_id
+            WHERE oi.order_id = ?
+              AND {qty_filter}
+            ORDER BY oi.id ASC
+            """,
+            (order_id,),
+        ).fetchall()
+    else:
+        items = conn.execute(
+            f"""
+            SELECT
+                COALESCE(oi.product_name, p.name) AS name,
+                {qty_expr} AS quantity
+            FROM order_items oi
+            JOIN products p ON p.id = oi.product_id
+            JOIN station_categories sc
+              ON sc.category_id = p.category_id
+             AND sc.station_id = ?
+             AND sc.event_id = p.event_id
+            WHERE oi.order_id = ?
+              AND {qty_filter}
+            ORDER BY oi.id ASC
+            """,
+            (station_id, order_id),
+        ).fetchall()
     item_list = [dict(i) for i in items if int(i["quantity"] or 0) > 0]
     if not item_list:
         return None
@@ -1122,23 +1173,36 @@ def fetch_station_ticket_data(conn, order_id: int, station_id: int) -> dict | No
     # SQLite CURRENT_TIMESTAMP oft "YYYY-MM-DD HH:MM:SS"
     time_str = created[11:16] if len(created) >= 16 else created
 
+    if source == "station":
+        waiter_label = "THEKE"
+        table_label = order["table_name"] or "Theke"
+    elif order["waiter_id"] is None:
+        waiter_label = "Gast/QR"
+        table_label = order["table_name"] or "—"
+    else:
+        waiter_label = order["waiter_name"] or "—"
+        table_label = order["table_name"] or "—"
+
     return {
         "station_name": order["station_name"] or f"Station {station_id}",
-        "waiter_name": order["waiter_name"]
-        or ("Gast/QR" if order["waiter_id"] is None else "—"),
-        "table_name": order["table_name"] or "—",
+        "waiter_name": waiter_label,
+        "table_name": table_label,
         "order_number": order["order_number"] or order_id,
         "created_at": time_str,
         "event_name": order["event_name"] or "",
         "items": item_list,
+        "paid": want_paid,
+        "channel": source,
     }
 
 
-def build_station_ticket_payload(conn, order_id: int, station_id: int) -> dict | None:
+def build_station_ticket_payload(
+    conn, order_id: int, station_id: int, *, paid: bool = False
+) -> dict | None:
     """Ticket-Daten + ESC/POS Base64 fuer Agent/Browser."""
     import base64
 
-    data = fetch_station_ticket_data(conn, order_id, station_id)
+    data = fetch_station_ticket_data(conn, order_id, station_id, paid=paid)
     if not data:
         return None
     payload = build_station_ticket(**data)
@@ -1151,11 +1215,65 @@ def build_station_ticket_payload(conn, order_id: int, station_id: int) -> dict |
     }
 
 
-def print_station_order(conn, order_id: int, station_id: int) -> dict:
+def mark_station_status(
+    conn,
+    order_id: int,
+    station_id: int,
+    status: str,
+    *,
+    lock_display: bool = False,
+) -> None:
+    """Stationsstatus setzen (new/preparing/ready)."""
+    st = str(status or "").strip().lower()
+    if st not in ("new", "preparing", "ready"):
+        return
+    exists = conn.execute(
+        """
+        SELECT status FROM order_station_status
+        WHERE order_id = ? AND station_id = ?
+        """,
+        (order_id, station_id),
+    ).fetchone()
+    if not exists:
+        conn.execute(
+            """
+            INSERT INTO order_station_status (order_id, station_id, status)
+            VALUES (?, ?, ?)
+            """,
+            (order_id, station_id, st),
+        )
+    else:
+        cur = str(exists["status"] or "").lower()
+        if cur == "ready" and st != "ready":
+            return
+        if cur == st:
+            return
+        conn.execute(
+            """
+            UPDATE order_station_status
+            SET status = ?, updated_at = CURRENT_TIMESTAMP
+            WHERE order_id = ? AND station_id = ?
+            """,
+            (st, order_id, station_id),
+        )
+    if lock_display or st == "preparing":
+        conn.execute(
+            """
+            UPDATE station_display
+            SET locked = 1
+            WHERE order_id = ? AND station_id = ?
+            """,
+            (order_id, station_id),
+        )
+
+
+def print_station_order(
+    conn, order_id: int, station_id: int, *, paid: bool = False
+) -> dict:
     cfg = station_printer_cfg(conn, station_id)
     if not cfg:
         return {"ok": False, "skipped": True, "reason": "printer disabled"}
-    data = fetch_station_ticket_data(conn, order_id, station_id)
+    data = fetch_station_ticket_data(conn, order_id, station_id, paid=paid)
     if not data:
         return {"ok": False, "skipped": True, "reason": "no station items"}
     payload = build_station_ticket(**data)
@@ -1182,8 +1300,14 @@ def print_station_order(conn, order_id: int, station_id: int) -> dict:
     return {"ok": True, "target": target, "order_id": order_id, "station_id": station_id}
 
 
-def print_station_order_async(order_id: int, station_ids: list[int]) -> None:
-    """Nach Commit: nur wenn Autodruck aktiv – sonst manuell an der Theke."""
+def print_station_order_async(
+    order_id: int,
+    station_ids: list[int],
+    *,
+    paid: bool = False,
+    mark_preparing: bool = True,
+) -> None:
+    """Nach Commit: Autodruck. Bedienung → preparing; Theke (paid) → ready."""
     ids = [int(s) for s in station_ids if s is not None]
     if not ids:
         return
@@ -1197,14 +1321,25 @@ def print_station_order_async(order_id: int, station_ids: list[int]) -> None:
                 if not is_ticket_autoprint_enabled(conn):
                     log.info("autoprint off – skip order=%s", order_id)
                     return
+                meta = conn.execute(
+                    "SELECT source FROM orders WHERE id = ?",
+                    (order_id,),
+                ).fetchone()
+                source = str((meta["source"] if meta else "") or "waiter")
                 for sid in ids:
                     try:
-                        result = print_station_order(conn, order_id, sid)
-                        if result.get("ok"):
+                        # Theken-Bons nur mit paid=True; Bedienung unbezahlt
+                        result = print_station_order(
+                            conn, order_id, sid, paid=bool(paid)
+                        )
+                        printed_ok = bool(result.get("ok"))
+                        client_print = result.get("reason") == "client_browser"
+                        if printed_ok:
                             log.info(
-                                "ticket printed order=%s station=%s -> %s",
+                                "ticket printed order=%s station=%s paid=%s -> %s",
                                 order_id,
                                 sid,
+                                bool(paid),
                                 result.get("target"),
                             )
                         elif not result.get("skipped"):
@@ -1214,6 +1349,19 @@ def print_station_order_async(order_id: int, station_ids: list[int]) -> None:
                                 sid,
                                 result,
                             )
+                        # Status auch bei Browser-Fallback setzen (Client druckt selbst)
+                        if printed_ok or client_print:
+                            if paid:
+                                mark_station_status(conn, order_id, sid, "ready")
+                            elif mark_preparing and source != "station":
+                                mark_station_status(
+                                    conn,
+                                    order_id,
+                                    sid,
+                                    "preparing",
+                                    lock_display=True,
+                                )
+                            conn.commit()
                     except Exception as exc:
                         log.exception(
                             "ticket exception order=%s station=%s: %s",
